@@ -1624,6 +1624,49 @@ def test_parse_report_joins_lines_until_a_rule_closes_the_record() -> None:
     assert lint._parse_report("a.yaml:1:1: [warning] never closes\n")[1]
 
 
+def test_parse_report_does_not_rescan_a_record_that_cannot_close() -> None:
+    """Re-matching the growing record on every line took cubic time.
+
+    This report, under 8 KiB, took about 10 seconds that way.
+    """
+    first = "a.yaml:1:1: [error] " + "a:1:1: [error] (x" * 200
+    text = first + "\n" + "b\n" * 2000
+    started = time.monotonic()
+    findings, unparsed = lint._parse_report(text)
+    assert time.monotonic() - started < 2
+    assert findings == []
+    assert unparsed == text.removesuffix("\n")
+
+
+def test_parse_report_leaves_a_location_int_cannot_convert_unparsed() -> None:
+    """A 5,000-digit line made int() raise ValueError out of the parser."""
+    at_bound = "a.yaml:1:" + "9" * 640 + ": [error] m (colons)"
+    past = "a.yaml:" + "9" * 5000 + ":1: [error] m (colons)"
+    after = "a.yaml:2:1: [error] n (truthy)"
+    findings, unparsed = lint._parse_report(f"{at_bound}\n{past}\n{after}\n")
+    assert [(f.line, f.column) for f in findings] == [(1, int("9" * 640))]
+    assert unparsed == f"{past}\n{after}"
+    assert lint._parse_finding("a.yaml:1:" + "9" * 641 + ": [error] m (colons)") is None
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        pytest.param("9" * 641 + ":1", id="line"),
+        pytest.param("1:" + "9" * 641, id="column"),
+    ],
+)
+def test_parse_report_keeps_a_long_location_out_of_the_path(location: str) -> None:
+    """A bounded pattern read the oversized location as part of the path.
+
+    The record then opened at the later location on the same line, so
+    this error was reported as a warning and nothing was left unparsed.
+    """
+    text = f"a.yaml:{location}: [error] b:2:1: [warning] m (colons)"
+    assert lint._parse_report(f"{text}\n") == ([], text)
+    assert lint._parse_finding(text) is None
+
+
 @pytest.mark.parametrize(
     "config",
     [
