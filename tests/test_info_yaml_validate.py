@@ -1071,10 +1071,11 @@ def test_summary_strips_control_characters() -> None:
     assert "\x00" not in report.escape_table_cell("a\x00b")
 
 
-def test_trailing_backslash_cannot_neutralise_the_pipe_escape() -> None:
-    r"""'a\' + '|' must not emit 'a\\|', which GFM reads as a cell break."""
-    assert report.escape_table_cell("a\\|b") == "a\\\\\\|b"
-    assert report.escape_table_cell("a\\") == "a\\\\"
+def test_table_cell_escapes_pipes_and_keeps_backslashes() -> None:
+    r"""GFM drops only the backslash before a pipe; '\\|' stays one cell."""
+    assert report.escape_table_cell("a\\|b") == "a\\\\|b"
+    assert report.escape_table_cell("a\\b") == "a\\b"
+    assert report.escape_table_cell("a\\") == "a\\"
 
 
 def test_summary_renders_findings_as_code_spans() -> None:
@@ -1089,6 +1090,41 @@ def test_summary_renders_findings_as_code_spans() -> None:
 def test_summary_renders_schema_findings_as_code_spans() -> None:
     result = report.Result(project="example", schema_errors=["[link](https://x.test)"])
     assert "- `[link](https://x.test)`" in report.render_summary(result, "INFO.yaml")
+
+
+def test_summary_findings_show_pipes_and_backslashes_as_written() -> None:
+    """A bullet is not a table row; a table escape would show literally."""
+    finding = report.LintFinding(
+        line=1, column=1, level="error", rule="colons", message="c\\|d"
+    )
+    result = report.Result(
+        project="example",
+        schema_errors=["a|b"],
+        repository_errors=["e\\"],
+        lint_findings=[finding],
+    )
+    lines = report.render_summary(result, "INFO.yaml").splitlines()
+    assert "- `1:1 [error] c\\|d (colons)`" in lines
+    assert "- `a|b`" in lines
+    assert "- `e\\`" in lines
+
+
+def test_summary_empty_entry_cannot_pair_with_the_next_span() -> None:
+    """Bare '``' would close on the next entry's fence, exposing markup."""
+    result = report.Result(project="p", repositories=["", "`![x](https://x.test)"])
+    lines = report.render_summary(result, "INFO.yaml").splitlines()
+    assert "| Declared repositories | _empty_<br>`` `![x](https://x.test) `` |" in lines
+
+
+def test_summary_placeholder_for_backtick_runs_past_the_fence_limit() -> None:
+    """cmark-gfm renders text after an over-long fence as Markdown."""
+    fits = "`" * 79 + "![x](https://x.test)"
+    long = "`" * 80 + "![x](https://x.test)"
+    result = report.Result(project=fits, repositories=[long], schema_errors=[long])
+    lines = report.render_summary(result, "INFO.yaml").splitlines()
+    assert f"| Project | {report.code_span(fits)} |" in lines
+    assert f"| Declared repositories | {report.LONG_RUN_VALUE} |" in lines
+    assert f"- {report.LONG_RUN_VALUE}" in lines
 
 
 def test_sanitise_collapses_crlf() -> None:
@@ -1292,6 +1328,27 @@ def test_entry_too_deep_to_repr_is_reported_end_to_end(
         assert "is not a string" in out or "nests too deeply to load" in out
     else:
         assert "is not a string" in out
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX decodes bytes as surrogates")
+def test_project_name_not_valid_utf8_is_reported(
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A name byte that is not UTF-8 is escaped in the files, not raised."""
+    code, records, summary, _ = _run_main(
+        workspace,
+        monkeypatch,
+        capsys,
+        yaml.safe_dump(VALID_INFO),
+        project="\udcff",
+        lint_yaml="false",
+    )
+    assert code == 1
+    assert records["valid"] == "false"
+    assert records["project"] == "\\udcff"
+    assert "\\udcff" in summary
 
 
 def test_unrecognised_lint_yaml_value_fails(

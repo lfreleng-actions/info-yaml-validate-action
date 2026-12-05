@@ -347,9 +347,11 @@ into five review cycles.
   which permits a multi-line value, and a newline in a single-line record
   would let it append further keys — `valid` among them.
 - Values reaching the job summary lose line breaks and control characters
-  before rendering, and escape backslashes ahead of pipes. A newline would
+  before rendering, and escape pipes in table cells. A newline would
   otherwise end the table row and let the rest render as a heading or a
-  fresh table.
+  fresh table. Each value shows as a code span; an empty value, or one
+  holding a run of 80 or more backticks, which no code span can hold
+  whole, shows as a placeholder instead.
 - Boolean inputs accept recognised spellings and nothing else. A
   mis-spelling such as `enabled` fails the run rather than disabling a
   gate without saying so.
