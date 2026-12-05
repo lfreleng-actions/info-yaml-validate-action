@@ -63,7 +63,9 @@ properties:
       company:
         type: "string"
       timezone:
-        pattern: '([A-Z][a-z]*\s*)+\/([A-Za-z_-])+'
+        # Upstream repeats the first group, which made a search of a long
+        # value with no '/' quadratic; this matches the same values.
+        pattern: '[A-Z][a-z]*\s*\/[A-Za-z_-]'
     additionalProperties: false
   primary_contact: *user_object
   issue_tracking:

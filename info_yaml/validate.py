@@ -24,7 +24,12 @@ from typing import Any, TextIO
 
 import yaml
 
-from info_yaml.checks import check_repositories, extract_repositories, validate_schema
+from info_yaml.checks import (
+    check_repositories,
+    describe_entry,
+    extract_repositories,
+    validate_schema,
+)
 from info_yaml.lint import lint_yaml, resolve_lint_config
 from info_yaml.report import (
     LintFinding,
@@ -305,9 +310,7 @@ def validate(
 
     result = Result(
         project=resolved_project,
-        repositories=[
-            entry if isinstance(entry, str) else repr(entry) for entry in entries
-        ],
+        repositories=[describe_entry(entry) for entry in entries],
         schema_errors=schema_errors,
         repository_errors=repository_errors,
         repository_checked=require_repository_match,

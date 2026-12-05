@@ -425,6 +425,7 @@ corrects it to valid **Draft 2020-12**:
 | `$schema`                                   | The unversioned `http://json-schema.org/schema#`                                    | `https://json-schema.org/draft/2020-12/schema`   |
 | `project_lead.properties.email.required`    | `required: false`, a Draft 3 spelling that later drafts ignore                      | Removed; properties are optional by default      |
 | `project_lead.properties.timezone.required` | As above                                                                            | Removed                                          |
+| `project_lead.properties.timezone.pattern`  | A repeated group made searching a long value with no `/` take quadratic time        | One group, matching the same values linearly     |
 | `issue_tracking.properties.required`        | Declared a *property named `required`*, so nothing enforced `type` and `url`        | Moved to the `issue_tracking` object             |
 
 <!-- markdownlint-enable MD013 -->

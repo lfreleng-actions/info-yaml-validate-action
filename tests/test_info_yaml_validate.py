@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
@@ -17,7 +18,7 @@ import pytest
 import yaml
 
 import info_yaml_validate as iyv
-from info_yaml import lint, report
+from info_yaml import checks, lint, report
 from info_yaml import validate as core
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -257,6 +258,108 @@ def test_root_level_error_reports_document_root() -> None:
     assert findings and findings[0].startswith("(document root):")
 
 
+def _nested(depth: int) -> list[Any]:
+    """A list nested ``depth`` levels deep, past any recursion limit."""
+    value: list[Any] = []
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+def test_too_deeply_nested_document_is_refused(schema: Any) -> None:
+    """Rendering a finding recurses; a RecursionError would skip outputs."""
+    document = dict(VALID_INFO, committers=_nested(20_000))
+    with pytest.raises(core.InfoYamlError, match="nests too deeply"):
+        core.validate_schema(document, schema)
+
+
+def _alias_ladder(rungs: int) -> list[Any]:
+    """A list that expands to 2**rungs strings, as YAML aliases build it."""
+    value: list[Any] = ["x", "x"]
+    for _ in range(rungs):
+        value = [value, value]
+    return value
+
+
+def test_alias_ladder_is_refused_by_the_schema_check(schema: Any) -> None:
+    """Validating and rendering copy each alias; 2**40 copies never finish."""
+    text = "\n".join(
+        ["a0: &a0 [x, x]"]
+        + [f"a{rung}: &a{rung} [*a{rung - 1}, *a{rung - 1}]" for rung in range(1, 41)]
+        + ["project: *a40", ""]
+    )
+    document = core.parse_yaml(text, Path("INFO.yaml"), label="INFO.yaml")
+    with pytest.raises(core.InfoYamlError, match="once its aliases are expanded"):
+        core.validate_schema(document, schema)
+
+
+def test_long_string_named_by_aliases_is_refused(schema: Any) -> None:
+    """2**15 copies of a 20,000-character string render to gigabytes.
+
+    The ladder, built inside 'project', holds 65,537 values with the
+    root's, under the value bound.
+    """
+    ladder = '&l0 [&s "' + "\\0" * 20_000 + '", *s]'
+    for rung in range(1, 15):
+        ladder = f"&l{rung} [{ladder}, *l{rung - 1}]"
+    text = f"project: {ladder}\n"
+    document = core.parse_yaml(text, Path("INFO.yaml"), label="INFO.yaml")
+    with pytest.raises(core.InfoYamlError, match="characters of text"):
+        core.validate_schema(document, schema)
+
+
+def test_text_bound_is_inclusive(schema: Any) -> None:
+    limit = checks.MAX_EXPANDED_TEXT
+    assert core.validate_schema(["x" * (limit - 1), "x"], schema) == []
+    with pytest.raises(core.InfoYamlError, match="characters of text"):
+        core.validate_schema(["x" * limit, "x"], schema)
+    with pytest.raises(core.InfoYamlError, match="characters of text"):
+        core.validate_schema([1 << (3 * limit + 3)], schema)
+
+
+def test_document_containing_itself_is_refused(schema: Any) -> None:
+    document = core.parse_yaml(
+        "repositories: &loop [*loop]\n", Path("INFO.yaml"), label="INFO.yaml"
+    )
+    with pytest.raises(core.InfoYamlError, match="contains itself"):
+        core.validate_schema(document, schema)
+
+
+@pytest.mark.parametrize(
+    ("zone", "valid"),
+    [
+        ("Europe/London", True),
+        ("America/Argentina/Buenos_Aires", True),
+        ("Etc/GMT-1", True),
+        ("New York/x", True),
+        ("UTC", False),
+        ("europe/london", False),
+        ("Europe/", False),
+        ("Europe/1", False),
+    ],
+)
+def test_timezone_pattern(schema: Any, zone: str, valid: bool) -> None:
+    lead = dict(VALID_INFO["project_lead"], timezone=zone)
+    document = dict(VALID_INFO, project_lead=lead)
+    assert (core.validate_schema(document, schema) == []) is valid
+
+
+def test_long_timezone_is_checked_in_linear_time(schema: Any) -> None:
+    """A repeated group made searching 40,000 characters take over 10 s."""
+    lead = dict(VALID_INFO["project_lead"], timezone="A" * 40_000)
+    start = time.monotonic()
+    findings = core.validate_schema(dict(VALID_INFO, project_lead=lead), schema)
+    assert time.monotonic() - start < 5
+    assert [finding.split(":")[0] for finding in findings] == ["project_lead.timezone"]
+
+
+def test_integer_too_long_to_display_is_refused(schema: Any) -> None:
+    """repr() of an int past the digit limit raises ValueError."""
+    document = dict(VALID_INFO, project=16**5000)
+    with pytest.raises(core.InfoYamlError, match="cannot be displayed"):
+        core.validate_schema(document, schema)
+
+
 # --------------------------------------------------------------------------
 # Repository check
 # --------------------------------------------------------------------------
@@ -313,6 +416,142 @@ def test_non_string_entry_is_reported() -> None:
     findings = core.check_repositories(["example", 42], "example")
     assert len(findings) == 1
     assert "not a string" in findings[0]
+
+
+def test_entry_too_deep_to_repr_is_still_reported() -> None:
+    """repr() raises RecursionError here; the entry must still draw a finding."""
+    findings = core.check_repositories(["example", _nested(100_000)], "example")
+    assert len(findings) == 1
+    assert "entry [[[[" in findings[0]
+    assert "... is not a string" in findings[0]
+
+
+def test_entry_from_an_alias_ladder_is_reported_briefly() -> None:
+    """repr() of 2**40 shared strings would exhaust memory long before."""
+    findings = core.check_repositories(["example", _alias_ladder(40)], "example")
+    assert len(findings) == 1
+    assert "is not a string" in findings[0]
+    assert len(findings[0]) < 2 * checks.ENTRY_DISPLAY_LIMIT
+
+
+@pytest.mark.parametrize(
+    ("entry", "shown"),
+    [
+        pytest.param([1, "a", None], "[1, 'a', None]", id="list"),
+        pytest.param({"k": (1,)}, "{'k': (1,)}", id="mapping"),
+        pytest.param(16**5000, "<int too long to display>", id="int-too-long"),
+    ],
+)
+def test_non_string_entry_is_shown_as_repr(entry: Any, shown: str) -> None:
+    findings = core.check_repositories([entry], "example")
+    assert f"entry {shown} is not a string" in findings[0]
+
+
+def test_entry_containing_itself_is_shown_as_repr() -> None:
+    entry: list[Any] = []
+    entry.append(entry)
+    findings = core.check_repositories([entry], "example")
+    assert "entry [[...]] is not a string" in findings[0]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("\0" * 600, id="escaped"),
+        pytest.param("x" * 600, id="plain"),
+        pytest.param("'" * 600, id="single-quote"),
+        pytest.param("a" * 600 + "'", id="single-quote-late"),
+        pytest.param("'\"" * 300, id="both-quotes"),
+        pytest.param("a" * 600 + "\"'", id="both-quotes-late"),
+        pytest.param("\U0001f600" * 600, id="astral"),
+        pytest.param(b"\0'" * 300, id="bytes-single-quote"),
+        pytest.param(b"a" * 600 + b"'\"", id="bytes-both-quotes-late"),
+        pytest.param("x" * checks.ENTRY_DISPLAY_LIMIT, id="at-limit"),
+        pytest.param("x" * (checks.ENTRY_DISPLAY_LIMIT + 1), id="past-limit"),
+    ],
+)
+def test_long_scalar_in_entry_is_shown_as_its_repr_cut(value: Any) -> None:
+    limit = checks.ENTRY_DISPLAY_LIMIT
+    whole = repr([value])
+    want = whole if len(whole) <= limit else whole[:limit] + "..."
+    assert checks.describe_entry([value]) == want
+
+
+def test_long_scalar_in_entry_is_rendered_from_a_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A string named by many entries must not be rendered whole for each."""
+    lengths: list[int] = []
+
+    def spy(value: Any) -> str:
+        lengths.append(len(value))
+        return repr(value)
+
+    monkeypatch.setattr(checks, "repr", spy, raising=False)
+    shared = ["\0" * 60_000]
+    findings = core.check_repositories([shared] * 3, "example")
+    assert len(findings) == 3
+    assert lengths
+    assert max(lengths) <= checks.ENTRY_DISPLAY_LIMIT + 1
+
+
+def test_shared_int_in_entries_is_converted_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An int named by many entries, at any depth, renders once per check."""
+    converted: list[int] = []
+
+    def spy(value: Any) -> str:
+        if type(value) is int:
+            converted.append(value)
+        return repr(value)
+
+    monkeypatch.setattr(checks, "repr", spy, raising=False)
+    shared = 16**3000
+    entries = [shared, shared, [shared], {"k": [shared]}]
+    findings = core.check_repositories(entries, "example")
+    assert converted == [shared]
+    limit = checks.ENTRY_DISPLAY_LIMIT
+    assert findings == [
+        f"declared repository entry {repr(entry)[:limit]}... is not a string; "
+        "every entry must name a repository"
+        for entry in entries
+    ]
+
+
+def test_transient_int_entries_are_not_confused() -> None:
+    """A range builds each int as it iterates; freed ids must not be reused."""
+    entries = range(10**30, 10**30 + 10)
+    findings = core.check_repositories(entries, "example")
+    assert findings == [
+        f"declared repository entry {entry} is not a string; "
+        "every entry must name a repository"
+        for entry in entries
+    ]
+
+
+def test_mismatch_findings_stay_short_for_a_long_project() -> None:
+    """Each finding repeated a 60,000-character project in full."""
+    findings = core.check_repositories(["q"] * 1_000, "p" * 60_000)
+    assert len(findings) == 1_000
+    assert sum(map(len, findings)) < 1_000 * 3 * checks.ENTRY_DISPLAY_LIMIT
+
+
+@pytest.mark.parametrize(
+    "size",
+    [
+        pytest.param(checks.ENTRY_DISPLAY_LIMIT, id="at-limit"),
+        pytest.param(checks.ENTRY_DISPLAY_LIMIT + 1, id="past-limit"),
+    ],
+)
+def test_mismatch_finding_cuts_entry_and_project(size: int) -> None:
+    limit = checks.ENTRY_DISPLAY_LIMIT
+    entry, project = "e" * size, "p" * size
+    shown = "..." if size > limit else ""
+    assert core.check_repositories([entry], project) == [
+        f"declared repository '{entry[:limit]}{shown}' is neither the project "
+        f"'{project[:limit]}{shown}' nor an ancestor of it"
+    ]
 
 
 def test_non_string_entry_survives_the_bundled_schema(schema: Any) -> None:
@@ -912,6 +1151,31 @@ def test_disabled_lint_stage_is_skipped_and_recorded(
     assert records["lint-error-count"] == "0"
     assert "| YAML lint | _skipped_ |" in summary
     assert "YAML lint skipped by request" in out
+
+
+def test_entry_too_deep_to_repr_is_reported_end_to_end(
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """validate() renders each entry for the report, as the check does."""
+    document = {
+        key: value for key, value in VALID_INFO.items() if key != "repositories"
+    }
+    depth = 20_000
+    text = (
+        yaml.safe_dump(document)
+        + "repositories: [example, "
+        + "[" * depth
+        + "]" * depth
+        + "]\n"
+    )
+    code, records, _, out = _run_main(
+        workspace, monkeypatch, capsys, text, project="example", lint_yaml="false"
+    )
+    assert code == 1
+    assert records["valid"] == "false"
+    assert "is not a string" in out
 
 
 def test_unrecognised_lint_yaml_value_fails(
