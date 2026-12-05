@@ -18,7 +18,7 @@ import pytest
 import yaml
 
 import info_yaml_validate as iyv
-from info_yaml import checks, lint, report
+from info_yaml import checks, lint, loader, report
 from info_yaml import validate as core
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -770,6 +770,118 @@ def test_malformed_yaml_is_reported(tmp_path: Path) -> None:
         core.load_yaml(path, label="INFO.yaml")
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("date: 2023-02-30\n", id="impossible-date"),
+        pytest.param("count: !!int x\n", id="tagged-int"),
+        pytest.param("when: !!timestamp x\n", id="tagged-timestamp"),
+        pytest.param("flag: !!bool x\n", id="tagged-bool"),
+        pytest.param("count: !!int ''\n", id="tagged-empty-int"),
+        pytest.param("ratio: !!float ''\n", id="tagged-empty-float"),
+        pytest.param("big: 1" + "0" * 5000 + "\n", id="int-too-long"),
+        pytest.param(
+            "ratio: !!float " + ":".join(["1"] * 180) + "\n", id="float-overflow"
+        ),
+        pytest.param("{<<: " * 2000 + "{}" + "}" * 2000 + "\n", id="merge-too-deep"),
+        pytest.param("a: {<<: 1}\n", id="merge-scalar"),
+        pytest.param("a: {<<: [{x: 1}, 1]}\n", id="merge-list-of-scalar"),
+    ],
+)
+def test_unconstructable_value_is_reported(tmp_path: Path, text: str) -> None:
+    path = tmp_path / "INFO.yaml"
+    path.write_text(text)
+    with pytest.raises(core.InfoYamlError, match="not valid YAML"):
+        core.load_yaml(path, label="INFO.yaml")
+
+
+def test_document_too_deep_for_the_pure_python_loader_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fallback loader composes recursively; libyaml does not."""
+    monkeypatch.setattr(core, "LOADER", loader.BoundedSafeLoader)
+    path = tmp_path / "INFO.yaml"
+    path.write_text("[" * 20_000 + "]" * 20_000 + "\n")
+    with pytest.raises(core.InfoYamlError, match="nests too deeply to load"):
+        core.load_yaml(path, label="INFO.yaml")
+
+
+def _merge_ladder(rungs: int) -> str:
+    """Mappings that each merge the last twice: 2**rungs merged entries."""
+    lines = ["a0: &a0 {x: 1}"]
+    lines += [f"a{n}: &a{n} {{<<: [*a{n - 1}, *a{n - 1}]}}" for n in range(1, rungs)]
+    return "\n".join(lines) + "\n"
+
+
+@pytest.mark.parametrize("flavour", ["libyaml", "pure-python"])
+def test_merge_ladder_is_refused_while_loading(
+    monkeypatch: pytest.MonkeyPatch, flavour: str
+) -> None:
+    """PyYAML copies every merged entry; 2**40 copies never finish."""
+    if flavour == "pure-python":
+        monkeypatch.setattr(core, "LOADER", loader.BoundedSafeLoader)
+    start = time.monotonic()
+    with pytest.raises(core.InfoYamlError, match="merge keys copy more than"):
+        core.parse_yaml(_merge_ladder(40), Path("INFO.yaml"), label="INFO.yaml")
+    assert time.monotonic() - start < 5
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "base: &b {x: 1, y: 2}\nother: &o {y: 3, z: 4}\nm: {<<: [*b, *o], x: 0}\n",
+        "base: &b {x: 1}\nm: {<<: *b, y: 2}\nn: {<<: *b, x: 5}\n",
+        "deep: &d {<<: {<<: {k: v}, j: 1}}\nm: {<<: *d}\n",
+        "keys: {=: value}\n",
+    ],
+)
+def test_merges_within_the_bound_load_as_pyyaml_loads_them(text: str) -> None:
+    loaded = core.parse_yaml(text, Path("INFO.yaml"), label="INFO.yaml")
+    assert loaded == yaml.load(text, Loader=yaml.SafeLoader)  # nosec B506
+
+
+def test_merge_bound_counts_every_entry_copied(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(loader, "MAX_MERGED_ENTRIES", 4)
+    at_bound = "b: &b {x: 1, y: 2}\nm: {<<: *b}\nn: {<<: *b}\n"
+    assert core.parse_yaml(at_bound, Path("INFO.yaml"), label="INFO.yaml")["n"] == {
+        "x": 1,
+        "y": 2,
+    }
+    with pytest.raises(core.InfoYamlError, match="merge keys copy more than 4"):
+        core.parse_yaml(
+            at_bound + "o: {<<: *b}\n", Path("INFO.yaml"), label="INFO.yaml"
+        )
+
+
+@pytest.mark.parametrize("flavour", ["libyaml", "pure-python"])
+def test_merge_fan_out_is_refused_before_rescanning(
+    monkeypatch: pytest.MonkeyPatch, flavour: str
+) -> None:
+    """One merge list naming a large mapping rescanned it per alias.
+
+    10,000 aliases of a 10,000-entry mapping meant 100 million entries
+    scanned before the bound was checked.
+    """
+    if flavour == "pure-python":
+        monkeypatch.setattr(core, "LOADER", loader.BoundedSafeLoader)
+    entries = ", ".join(f"k{n}: 1" for n in range(10_000))
+    text = f"a: &a {{{entries}}}\nb: {{<<: [{', '.join(['*a'] * 10_000)}]}}\n"
+    calls = 0
+    flatten = loader._BoundedMerges.flatten_mapping
+
+    def counted(self: loader._BoundedMerges, node: yaml.MappingNode) -> None:
+        nonlocal calls
+        calls += 1
+        flatten(self, node)
+
+    monkeypatch.setattr(loader._BoundedMerges, "flatten_mapping", counted)
+    with pytest.raises(core.InfoYamlError, match="merge keys copy more than"):
+        core.parse_yaml(text, Path("INFO.yaml"), label="INFO.yaml")
+    assert calls < 100
+
+
 def test_non_utf8_file_is_reported(tmp_path: Path) -> None:
     path = tmp_path / "INFO.yaml"
     path.write_bytes(b"project: \xff\xfe\n")
@@ -1175,7 +1287,11 @@ def test_entry_too_deep_to_repr_is_reported_end_to_end(
     )
     assert code == 1
     assert records["valid"] == "false"
-    assert "is not a string" in out
+    # Without libyaml, the pure-Python loader refuses the depth first.
+    if issubclass(core.LOADER, yaml.SafeLoader):
+        assert "is not a string" in out or "nests too deeply to load" in out
+    else:
+        assert "is not a string" in out
 
 
 def test_unrecognised_lint_yaml_value_fails(
