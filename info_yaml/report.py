@@ -21,6 +21,12 @@ from dataclasses import dataclass, field
 # Control characters that would corrupt a job summary or an output record.
 # Line breaks get their own handling; the rest simply go.
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+# cmark-gfm refuses a code span opened by more than this many backticks
+# (MAXBACKTICKS in its inlines.c) and renders the text inside as Markdown.
+MAX_FENCE = 80
+# What the job summary shows for a value no code span can hold whole.
+EMPTY_VALUE = "_empty_"
+LONG_RUN_VALUE = f"_not shown: a run of {MAX_FENCE} or more backticks_"
 
 
 @dataclass(frozen=True)
@@ -77,11 +83,17 @@ class Result:
 
 
 def append_to_env_file(env_var: str, content: str) -> None:
-    """Append content to a file named by an environment variable, if set."""
+    """Append content to a file named by an environment variable, if set.
+
+    A name passed on the command line that is not valid UTF-8 reaches
+    here holding lone surrogates, which strict UTF-8 cannot encode. They
+    are written as backslash escapes, as the stdout report writes them,
+    so the run still reports its verdict instead of a traceback.
+    """
     path = os.environ.get(env_var)
     if not path:
         return
-    with open(path, "a", encoding="utf-8") as handle:
+    with open(path, "a", encoding="utf-8", errors="backslashreplace") as handle:
         handle.write(content)
 
 
@@ -110,13 +122,13 @@ def sanitise(value: str) -> str:
 def escape_table_cell(value: str) -> str:
     r"""Escape a value for a GFM table cell.
 
-    Backslashes go first: escaping the pipe alone leaves a trailing
-    backslash in the value free to consume the escape that follows it, so
-    ``a\`` plus a pipe would emit ``a\\|`` and split the cell after all.
-    GFM treats ``\|`` as an escaped pipe *even inside code spans*, because
-    the table parser splits cells before inline parsing runs.
+    GFM treats ``\|`` as an escaped pipe *even inside code spans*,
+    because the table parser splits cells before inline parsing runs.
+    That step removes only a backslash directly before a pipe, and a
+    pipe after any backslash stays escaped, so every other backslash is
+    left as written: doubling it would show doubled in the code span.
     """
-    return sanitise(value).replace("\\", "\\\\").replace("|", "\\|")
+    return sanitise(value).replace("|", "\\|")
 
 
 def code_span(value: str) -> str:
@@ -178,15 +190,37 @@ def write_failure_outputs() -> None:
     append_to_env_file("GITHUB_OUTPUT", "".join(lines))
 
 
-def _cell(value: str) -> str:
-    """Render a value as a table-safe code span.
+def _summary_span(text: str) -> str:
+    """Render escaped text as a code span, or a placeholder when none fits.
 
-    Findings use this too, not merely table cells. A finding quotes
-    repository-controlled names, so rendering it as bare GFM would let
-    ``![text](url)`` become an image and ``[text](url)`` a link in the job
-    summary. A code span keeps it as the text it is.
+    An empty span is two bare backticks, which pair with the opening
+    fence of a later span in the same cell and expose the text between
+    as Markdown. A value holding a run of ``MAX_FENCE`` backticks needs
+    a fence longer than cmark-gfm accepts. Neither can show as written,
+    so each renders as a fixed placeholder.
     """
-    return code_span(escape_table_cell(value))
+    if not text:
+        return EMPTY_VALUE
+    if "`" * MAX_FENCE in text:
+        return LONG_RUN_VALUE
+    return code_span(text)
+
+
+def _cell(value: str) -> str:
+    """Render a value as a table-safe code span."""
+    return _summary_span(escape_table_cell(value))
+
+
+def _finding(value: str) -> str:
+    """Render a finding as a code span on its own bullet line.
+
+    A finding quotes repository-controlled names, so rendering it as bare
+    GFM would let ``![text](url)`` become an image and ``[text](url)`` a
+    link in the job summary. A code span keeps it as the text it is. The
+    bullet is not a table row, so no pipe or backslash is escaped: inside
+    a code span CommonMark shows a backslash escape as written.
+    """
+    return _summary_span(sanitise(value))
 
 
 def render_summary(result: Result, info_path: str) -> str:
@@ -228,14 +262,14 @@ def render_summary(result: Result, info_path: str) -> str:
     ]
     if result.lint_findings:
         rows.extend(["### YAML lint findings", ""])
-        rows.extend(f"- {_cell(item.describe())}" for item in result.lint_findings)
+        rows.extend(f"- {_finding(item.describe())}" for item in result.lint_findings)
         rows.append("")
     if result.schema_errors:
         rows.extend(["### Schema findings", ""])
-        rows.extend(f"- {_cell(item)}" for item in result.schema_errors)
+        rows.extend(f"- {_finding(item)}" for item in result.schema_errors)
         rows.append("")
     if result.repository_errors:
         rows.extend(["### Repository findings", ""])
-        rows.extend(f"- {_cell(item)}" for item in result.repository_errors)
+        rows.extend(f"- {_finding(item)}" for item in result.repository_errors)
         rows.append("")
     return "\n".join(rows) + "\n"

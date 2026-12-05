@@ -24,8 +24,14 @@ from typing import Any, TextIO
 
 import yaml
 
-from info_yaml.checks import check_repositories, extract_repositories, validate_schema
+from info_yaml.checks import (
+    check_repositories,
+    describe_entry,
+    extract_repositories,
+    validate_schema,
+)
 from info_yaml.lint import lint_yaml, resolve_lint_config
+from info_yaml.loader import BoundedCSafeLoader, BoundedSafeLoader
 from info_yaml.report import (
     LintFinding,
     Result,
@@ -54,7 +60,9 @@ BUNDLED_SCHEMA = (
 
 # PyYAML's C loader is markedly faster and is present in most wheels, but
 # the pure-Python loader is a correct fallback where libyaml is absent.
-LOADER = yaml.CSafeLoader if yaml.__with_libyaml__ else yaml.SafeLoader
+LOADER: type[Any] = (
+    BoundedCSafeLoader if BoundedCSafeLoader is not None else BoundedSafeLoader
+)
 
 
 def _write(stream: TextIO, line: str) -> None:
@@ -89,11 +97,34 @@ def read_text(path: Path, *, label: str) -> str:
 
 
 def parse_yaml(text: str, path: Path, *, label: str) -> Any:
-    """Parse a YAML document read from ``path``."""
+    """Parse a YAML document read from ``path``.
+
+    PyYAML builds dates, numbers and tagged values with Python's own
+    constructors, which raise their own errors for a scalar that matches
+    a type but is not a value of it, such as ``2023-02-30``,
+    ``!!timestamp text``, ``!!bool x`` (a ``KeyError``) or ``!!int ''``
+    (an ``IndexError``), or a base-60 ``!!float`` too large for a float
+    (an ``OverflowError``). Those are refused here like any other invalid
+    YAML, rather than escaping as a traceback. So is a document nested
+    deeper than the loader can follow: the pure-Python loader composes
+    recursively, and merging ``<<`` keys recurses with either loader. So
+    is one whose ``<<`` merge keys copy more than
+    ``info_yaml.loader.MAX_MERGED_ENTRIES`` entries: a few lines of them
+    would otherwise exhaust memory.
+    """
     try:
         return yaml.load(text, Loader=LOADER)  # nosec B506 - SafeLoader subclass
     except yaml.YAMLError as exc:
         raise InfoYamlError(f"{label} at '{path}' is not valid YAML: {exc}") from None
+    except RecursionError:
+        raise InfoYamlError(
+            f"{label} at '{path}' is not valid YAML: it nests too deeply to load"
+        ) from None
+    except (ValueError, AttributeError, KeyError, IndexError, OverflowError) as exc:
+        raise InfoYamlError(
+            f"{label} at '{path}' is not valid YAML: a value cannot be "
+            f"constructed ({type(exc).__name__}: {exc})"
+        ) from None
 
 
 def load_yaml(path: Path, *, label: str) -> Any:
@@ -305,9 +336,7 @@ def validate(
 
     result = Result(
         project=resolved_project,
-        repositories=[
-            entry if isinstance(entry, str) else repr(entry) for entry in entries
-        ],
+        repositories=[describe_entry(entry) for entry in entries],
         schema_errors=schema_errors,
         repository_errors=repository_errors,
         repository_checked=require_repository_match,
