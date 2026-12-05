@@ -525,3 +525,29 @@ uv run --no-config --frozen pytest -q
 PEP 723 header, locked by `scripts/survey.py.lock`. Refresh that lock
 with `uv lock --script scripts/survey.py` whenever the validator's
 dependencies change.
+
+### Fuzzing
+
+Three [Atheris](https://github.com/google/atheris) harnesses under
+`fuzz/` feed generated input to the code that handles untrusted text:
+
+- `fuzz_checks.py`: YAML parsing, the schema check, and the
+  extraction and matching of declared repositories.
+- `fuzz_lint.py`: the yamllint report parser and the `extends`
+  containment check.
+- `fuzz_report.py`: the escaping of workflow commands, table cells,
+  code spans, and the job summary.
+
+Beyond crashes, each harness checks its results against the contract
+the code documents. The test suite replays every seed without Atheris,
+in `tests/test_fuzz_harnesses.py`. Atheris is not a
+project dependency; to fuzz, install it in a separate environment
+along with the validator's dependencies, then run a harness from the
+repository root:
+
+```bash
+python fuzz/fuzz_checks.py -max_total_time=60
+```
+
+Pass a file name instead of options to replay one input, such as a
+crash file that a run wrote.
