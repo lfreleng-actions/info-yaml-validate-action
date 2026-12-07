@@ -347,9 +347,11 @@ into five review cycles.
   which permits a multi-line value, and a newline in a single-line record
   would let it append further keys — `valid` among them.
 - Values reaching the job summary lose line breaks and control characters
-  before rendering, and escape backslashes ahead of pipes. A newline would
+  before rendering, and escape pipes in table cells. A newline would
   otherwise end the table row and let the rest render as a heading or a
-  fresh table.
+  fresh table. Each value shows as a code span; an empty value, or one
+  holding a run of 80 or more backticks, which no code span can hold
+  whole, shows as a placeholder instead.
 - Boolean inputs accept recognised spellings and nothing else. A
   mis-spelling such as `enabled` fails the run rather than disabling a
   gate without saying so.
@@ -425,6 +427,7 @@ corrects it to valid **Draft 2020-12**:
 | `$schema`                                   | The unversioned `http://json-schema.org/schema#`                                    | `https://json-schema.org/draft/2020-12/schema`   |
 | `project_lead.properties.email.required`    | `required: false`, a Draft 3 spelling that later drafts ignore                      | Removed; properties are optional by default      |
 | `project_lead.properties.timezone.required` | As above                                                                            | Removed                                          |
+| `project_lead.properties.timezone.pattern`  | A repeated group made searching a long value with no `/` take quadratic time        | One group, matching the same values linearly     |
 | `issue_tracking.properties.required`        | Declared a *property named `required`*, so nothing enforced `type` and `url`        | Moved to the `issue_tracking` object             |
 
 <!-- markdownlint-enable MD013 -->
@@ -522,3 +525,29 @@ uv run --no-config --frozen pytest -q
 PEP 723 header, locked by `scripts/survey.py.lock`. Refresh that lock
 with `uv lock --script scripts/survey.py` whenever the validator's
 dependencies change.
+
+### Fuzzing
+
+Three [Atheris](https://github.com/google/atheris) harnesses under
+`fuzz/` feed generated input to the code that handles untrusted text:
+
+- `fuzz_checks.py`: YAML parsing, the schema check, and the
+  extraction and matching of declared repositories.
+- `fuzz_lint.py`: the yamllint report parser and the `extends`
+  containment check.
+- `fuzz_report.py`: the escaping of workflow commands, table cells,
+  code spans, and the job summary.
+
+Beyond crashes, each harness checks its results against the contract
+the code documents. The test suite replays every seed without Atheris,
+in `tests/test_fuzz_harnesses.py`. Atheris is not a
+project dependency; to fuzz, install it in a separate environment
+along with the validator's dependencies, then run a harness from the
+repository root:
+
+```bash
+python fuzz/fuzz_checks.py -max_total_time=60
+```
+
+Pass a file name instead of options to replay one input, such as a
+crash file that a run wrote.

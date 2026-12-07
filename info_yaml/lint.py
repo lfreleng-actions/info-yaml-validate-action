@@ -63,12 +63,23 @@ YAMLLINT_PYTHON_ENV = {
 # last parenthesised token; a syntax error carries the literal '(syntax)'.
 # A message may span lines: yamllint prints document text such as a
 # duplicated key as decoded, newline included, so the pattern is matched
-# against accumulated lines until it closes on a rule.
-_PARSABLE = re.compile(
-    r"(?P<path>[^\n]*?):(?P<line>\d+):(?P<column>\d+): "
-    r"\[(?P<level>error|warning)\] (?P<message>.*) \((?P<rule>[a-z0-9-]+)\)",
-    re.DOTALL,
+# against accumulated lines until it closes on a rule. A line or column
+# of over 640 digits, more than int() always converts, opens no record.
+# The atomic group stops the path at the earliest location, so that it
+# cannot run past an oversized one and open at a later one instead.
+_LOCATION = (
+    r"(?>(?P<path>[^\n]*?):(?:(?P<line>\d{1,640}):(?P<column>\d{1,640})"
+    r"|\d+:\d+(?P<long>)): \[(?P<level>error|warning)\] )(?(long)(?!))"
 )
+_PARSABLE = re.compile(
+    _LOCATION + r"(?P<message>.*) \((?P<rule>[a-z0-9-]+)\)", re.DOTALL
+)
+# What a record must hold for _PARSABLE to match it: a first line that
+# opens with the location and level, and a last line that closes on a
+# rule. Testing these first keeps the full match off a record that cannot
+# close yet, which would otherwise rescan it on every line it gains.
+_OPENS = re.compile(_LOCATION)
+_CLOSES = re.compile(r" \([a-z0-9-]+\)\Z")
 
 
 def _leaves_bundled_dir(name: str, conf_dir: PurePath = BUNDLED_CONF_DIR) -> bool:
@@ -224,19 +235,21 @@ def _parse_report(stdout: str) -> tuple[list[LintFinding], str | None]:
     which is the safe side.
     """
     findings: list[LintFinding] = []
-    current: str | None = None
+    record: list[str] = []
+    opens = False
     for line in stdout.splitlines():
-        if current is None:
+        if not record:
             if not line.strip():
                 continue
-            current = line
-        else:
-            current = f"{current}\n{line}"
-        finding = _parse_finding(current)
+            opens = _OPENS.match(line) is not None
+        record.append(line)
+        if not opens or _CLOSES.search(line) is None:
+            continue
+        finding = _parse_finding("\n".join(record))
         if finding is not None:
             findings.append(finding)
-            current = None
-    return findings, current
+            record = []
+    return findings, "\n".join(record) if record else None
 
 
 def _failure_detail(completed: subprocess.CompletedProcess[str]) -> str:

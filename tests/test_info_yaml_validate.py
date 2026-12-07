@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
@@ -17,7 +18,7 @@ import pytest
 import yaml
 
 import info_yaml_validate as iyv
-from info_yaml import lint, report
+from info_yaml import checks, lint, loader, report
 from info_yaml import validate as core
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -257,6 +258,108 @@ def test_root_level_error_reports_document_root() -> None:
     assert findings and findings[0].startswith("(document root):")
 
 
+def _nested(depth: int) -> list[Any]:
+    """A list nested ``depth`` levels deep, past any recursion limit."""
+    value: list[Any] = []
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+def test_too_deeply_nested_document_is_refused(schema: Any) -> None:
+    """Rendering a finding recurses; a RecursionError would skip outputs."""
+    document = dict(VALID_INFO, committers=_nested(20_000))
+    with pytest.raises(core.InfoYamlError, match="nests too deeply"):
+        core.validate_schema(document, schema)
+
+
+def _alias_ladder(rungs: int) -> list[Any]:
+    """A list that expands to 2**rungs strings, as YAML aliases build it."""
+    value: list[Any] = ["x", "x"]
+    for _ in range(rungs):
+        value = [value, value]
+    return value
+
+
+def test_alias_ladder_is_refused_by_the_schema_check(schema: Any) -> None:
+    """Validating and rendering copy each alias; 2**40 copies never finish."""
+    text = "\n".join(
+        ["a0: &a0 [x, x]"]
+        + [f"a{rung}: &a{rung} [*a{rung - 1}, *a{rung - 1}]" for rung in range(1, 41)]
+        + ["project: *a40", ""]
+    )
+    document = core.parse_yaml(text, Path("INFO.yaml"), label="INFO.yaml")
+    with pytest.raises(core.InfoYamlError, match="once its aliases are expanded"):
+        core.validate_schema(document, schema)
+
+
+def test_long_string_named_by_aliases_is_refused(schema: Any) -> None:
+    """2**15 copies of a 20,000-character string render to gigabytes.
+
+    The ladder, built inside 'project', holds 65,537 values with the
+    root's, under the value bound.
+    """
+    ladder = '&l0 [&s "' + "\\0" * 20_000 + '", *s]'
+    for rung in range(1, 15):
+        ladder = f"&l{rung} [{ladder}, *l{rung - 1}]"
+    text = f"project: {ladder}\n"
+    document = core.parse_yaml(text, Path("INFO.yaml"), label="INFO.yaml")
+    with pytest.raises(core.InfoYamlError, match="characters of text"):
+        core.validate_schema(document, schema)
+
+
+def test_text_bound_is_inclusive(schema: Any) -> None:
+    limit = checks.MAX_EXPANDED_TEXT
+    assert core.validate_schema(["x" * (limit - 1), "x"], schema) == []
+    with pytest.raises(core.InfoYamlError, match="characters of text"):
+        core.validate_schema(["x" * limit, "x"], schema)
+    with pytest.raises(core.InfoYamlError, match="characters of text"):
+        core.validate_schema([1 << (3 * limit + 3)], schema)
+
+
+def test_document_containing_itself_is_refused(schema: Any) -> None:
+    document = core.parse_yaml(
+        "repositories: &loop [*loop]\n", Path("INFO.yaml"), label="INFO.yaml"
+    )
+    with pytest.raises(core.InfoYamlError, match="contains itself"):
+        core.validate_schema(document, schema)
+
+
+@pytest.mark.parametrize(
+    ("zone", "valid"),
+    [
+        ("Europe/London", True),
+        ("America/Argentina/Buenos_Aires", True),
+        ("Etc/GMT-1", True),
+        ("New York/x", True),
+        ("UTC", False),
+        ("europe/london", False),
+        ("Europe/", False),
+        ("Europe/1", False),
+    ],
+)
+def test_timezone_pattern(schema: Any, zone: str, valid: bool) -> None:
+    lead = dict(VALID_INFO["project_lead"], timezone=zone)
+    document = dict(VALID_INFO, project_lead=lead)
+    assert (core.validate_schema(document, schema) == []) is valid
+
+
+def test_long_timezone_is_checked_in_linear_time(schema: Any) -> None:
+    """A repeated group made searching 40,000 characters take over 10 s."""
+    lead = dict(VALID_INFO["project_lead"], timezone="A" * 40_000)
+    start = time.monotonic()
+    findings = core.validate_schema(dict(VALID_INFO, project_lead=lead), schema)
+    assert time.monotonic() - start < 5
+    assert [finding.split(":")[0] for finding in findings] == ["project_lead.timezone"]
+
+
+def test_integer_too_long_to_display_is_refused(schema: Any) -> None:
+    """repr() of an int past the digit limit raises ValueError."""
+    document = dict(VALID_INFO, project=16**5000)
+    with pytest.raises(core.InfoYamlError, match="cannot be displayed"):
+        core.validate_schema(document, schema)
+
+
 # --------------------------------------------------------------------------
 # Repository check
 # --------------------------------------------------------------------------
@@ -313,6 +416,142 @@ def test_non_string_entry_is_reported() -> None:
     findings = core.check_repositories(["example", 42], "example")
     assert len(findings) == 1
     assert "not a string" in findings[0]
+
+
+def test_entry_too_deep_to_repr_is_still_reported() -> None:
+    """repr() raises RecursionError here; the entry must still draw a finding."""
+    findings = core.check_repositories(["example", _nested(100_000)], "example")
+    assert len(findings) == 1
+    assert "entry [[[[" in findings[0]
+    assert "... is not a string" in findings[0]
+
+
+def test_entry_from_an_alias_ladder_is_reported_briefly() -> None:
+    """repr() of 2**40 shared strings would exhaust memory long before."""
+    findings = core.check_repositories(["example", _alias_ladder(40)], "example")
+    assert len(findings) == 1
+    assert "is not a string" in findings[0]
+    assert len(findings[0]) < 2 * checks.ENTRY_DISPLAY_LIMIT
+
+
+@pytest.mark.parametrize(
+    ("entry", "shown"),
+    [
+        pytest.param([1, "a", None], "[1, 'a', None]", id="list"),
+        pytest.param({"k": (1,)}, "{'k': (1,)}", id="mapping"),
+        pytest.param(16**5000, "<int too long to display>", id="int-too-long"),
+    ],
+)
+def test_non_string_entry_is_shown_as_repr(entry: Any, shown: str) -> None:
+    findings = core.check_repositories([entry], "example")
+    assert f"entry {shown} is not a string" in findings[0]
+
+
+def test_entry_containing_itself_is_shown_as_repr() -> None:
+    entry: list[Any] = []
+    entry.append(entry)
+    findings = core.check_repositories([entry], "example")
+    assert "entry [[...]] is not a string" in findings[0]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("\0" * 600, id="escaped"),
+        pytest.param("x" * 600, id="plain"),
+        pytest.param("'" * 600, id="single-quote"),
+        pytest.param("a" * 600 + "'", id="single-quote-late"),
+        pytest.param("'\"" * 300, id="both-quotes"),
+        pytest.param("a" * 600 + "\"'", id="both-quotes-late"),
+        pytest.param("\U0001f600" * 600, id="astral"),
+        pytest.param(b"\0'" * 300, id="bytes-single-quote"),
+        pytest.param(b"a" * 600 + b"'\"", id="bytes-both-quotes-late"),
+        pytest.param("x" * checks.ENTRY_DISPLAY_LIMIT, id="at-limit"),
+        pytest.param("x" * (checks.ENTRY_DISPLAY_LIMIT + 1), id="past-limit"),
+    ],
+)
+def test_long_scalar_in_entry_is_shown_as_its_repr_cut(value: Any) -> None:
+    limit = checks.ENTRY_DISPLAY_LIMIT
+    whole = repr([value])
+    want = whole if len(whole) <= limit else whole[:limit] + "..."
+    assert checks.describe_entry([value]) == want
+
+
+def test_long_scalar_in_entry_is_rendered_from_a_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A string named by many entries must not be rendered whole for each."""
+    lengths: list[int] = []
+
+    def spy(value: Any) -> str:
+        lengths.append(len(value))
+        return repr(value)
+
+    monkeypatch.setattr(checks, "repr", spy, raising=False)
+    shared = ["\0" * 60_000]
+    findings = core.check_repositories([shared] * 3, "example")
+    assert len(findings) == 3
+    assert lengths
+    assert max(lengths) <= checks.ENTRY_DISPLAY_LIMIT + 1
+
+
+def test_shared_int_in_entries_is_converted_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An int named by many entries, at any depth, renders once per check."""
+    converted: list[int] = []
+
+    def spy(value: Any) -> str:
+        if type(value) is int:
+            converted.append(value)
+        return repr(value)
+
+    monkeypatch.setattr(checks, "repr", spy, raising=False)
+    shared = 16**3000
+    entries = [shared, shared, [shared], {"k": [shared]}]
+    findings = core.check_repositories(entries, "example")
+    assert converted == [shared]
+    limit = checks.ENTRY_DISPLAY_LIMIT
+    assert findings == [
+        f"declared repository entry {repr(entry)[:limit]}... is not a string; "
+        "every entry must name a repository"
+        for entry in entries
+    ]
+
+
+def test_transient_int_entries_are_not_confused() -> None:
+    """A range builds each int as it iterates; freed ids must not be reused."""
+    entries = range(10**30, 10**30 + 10)
+    findings = core.check_repositories(entries, "example")
+    assert findings == [
+        f"declared repository entry {entry} is not a string; "
+        "every entry must name a repository"
+        for entry in entries
+    ]
+
+
+def test_mismatch_findings_stay_short_for_a_long_project() -> None:
+    """Each finding repeated a 60,000-character project in full."""
+    findings = core.check_repositories(["q"] * 1_000, "p" * 60_000)
+    assert len(findings) == 1_000
+    assert sum(map(len, findings)) < 1_000 * 3 * checks.ENTRY_DISPLAY_LIMIT
+
+
+@pytest.mark.parametrize(
+    "size",
+    [
+        pytest.param(checks.ENTRY_DISPLAY_LIMIT, id="at-limit"),
+        pytest.param(checks.ENTRY_DISPLAY_LIMIT + 1, id="past-limit"),
+    ],
+)
+def test_mismatch_finding_cuts_entry_and_project(size: int) -> None:
+    limit = checks.ENTRY_DISPLAY_LIMIT
+    entry, project = "e" * size, "p" * size
+    shown = "..." if size > limit else ""
+    assert core.check_repositories([entry], project) == [
+        f"declared repository '{entry[:limit]}{shown}' is neither the project "
+        f"'{project[:limit]}{shown}' nor an ancestor of it"
+    ]
 
 
 def test_non_string_entry_survives_the_bundled_schema(schema: Any) -> None:
@@ -531,6 +770,118 @@ def test_malformed_yaml_is_reported(tmp_path: Path) -> None:
         core.load_yaml(path, label="INFO.yaml")
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("date: 2023-02-30\n", id="impossible-date"),
+        pytest.param("count: !!int x\n", id="tagged-int"),
+        pytest.param("when: !!timestamp x\n", id="tagged-timestamp"),
+        pytest.param("flag: !!bool x\n", id="tagged-bool"),
+        pytest.param("count: !!int ''\n", id="tagged-empty-int"),
+        pytest.param("ratio: !!float ''\n", id="tagged-empty-float"),
+        pytest.param("big: 1" + "0" * 5000 + "\n", id="int-too-long"),
+        pytest.param(
+            "ratio: !!float " + ":".join(["1"] * 180) + "\n", id="float-overflow"
+        ),
+        pytest.param("{<<: " * 2000 + "{}" + "}" * 2000 + "\n", id="merge-too-deep"),
+        pytest.param("a: {<<: 1}\n", id="merge-scalar"),
+        pytest.param("a: {<<: [{x: 1}, 1]}\n", id="merge-list-of-scalar"),
+    ],
+)
+def test_unconstructable_value_is_reported(tmp_path: Path, text: str) -> None:
+    path = tmp_path / "INFO.yaml"
+    path.write_text(text)
+    with pytest.raises(core.InfoYamlError, match="not valid YAML"):
+        core.load_yaml(path, label="INFO.yaml")
+
+
+def test_document_too_deep_for_the_pure_python_loader_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fallback loader composes recursively; libyaml does not."""
+    monkeypatch.setattr(core, "LOADER", loader.BoundedSafeLoader)
+    path = tmp_path / "INFO.yaml"
+    path.write_text("[" * 20_000 + "]" * 20_000 + "\n")
+    with pytest.raises(core.InfoYamlError, match="nests too deeply to load"):
+        core.load_yaml(path, label="INFO.yaml")
+
+
+def _merge_ladder(rungs: int) -> str:
+    """Mappings that each merge the last twice: 2**rungs merged entries."""
+    lines = ["a0: &a0 {x: 1}"]
+    lines += [f"a{n}: &a{n} {{<<: [*a{n - 1}, *a{n - 1}]}}" for n in range(1, rungs)]
+    return "\n".join(lines) + "\n"
+
+
+@pytest.mark.parametrize("flavour", ["libyaml", "pure-python"])
+def test_merge_ladder_is_refused_while_loading(
+    monkeypatch: pytest.MonkeyPatch, flavour: str
+) -> None:
+    """PyYAML copies every merged entry; 2**40 copies never finish."""
+    if flavour == "pure-python":
+        monkeypatch.setattr(core, "LOADER", loader.BoundedSafeLoader)
+    start = time.monotonic()
+    with pytest.raises(core.InfoYamlError, match="merge keys copy more than"):
+        core.parse_yaml(_merge_ladder(40), Path("INFO.yaml"), label="INFO.yaml")
+    assert time.monotonic() - start < 5
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "base: &b {x: 1, y: 2}\nother: &o {y: 3, z: 4}\nm: {<<: [*b, *o], x: 0}\n",
+        "base: &b {x: 1}\nm: {<<: *b, y: 2}\nn: {<<: *b, x: 5}\n",
+        "deep: &d {<<: {<<: {k: v}, j: 1}}\nm: {<<: *d}\n",
+        "keys: {=: value}\n",
+    ],
+)
+def test_merges_within_the_bound_load_as_pyyaml_loads_them(text: str) -> None:
+    loaded = core.parse_yaml(text, Path("INFO.yaml"), label="INFO.yaml")
+    assert loaded == yaml.load(text, Loader=yaml.SafeLoader)  # nosec B506
+
+
+def test_merge_bound_counts_every_entry_copied(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(loader, "MAX_MERGED_ENTRIES", 4)
+    at_bound = "b: &b {x: 1, y: 2}\nm: {<<: *b}\nn: {<<: *b}\n"
+    assert core.parse_yaml(at_bound, Path("INFO.yaml"), label="INFO.yaml")["n"] == {
+        "x": 1,
+        "y": 2,
+    }
+    with pytest.raises(core.InfoYamlError, match="merge keys copy more than 4"):
+        core.parse_yaml(
+            at_bound + "o: {<<: *b}\n", Path("INFO.yaml"), label="INFO.yaml"
+        )
+
+
+@pytest.mark.parametrize("flavour", ["libyaml", "pure-python"])
+def test_merge_fan_out_is_refused_before_rescanning(
+    monkeypatch: pytest.MonkeyPatch, flavour: str
+) -> None:
+    """One merge list naming a large mapping rescanned it per alias.
+
+    10,000 aliases of a 10,000-entry mapping meant 100 million entries
+    scanned before the bound was checked.
+    """
+    if flavour == "pure-python":
+        monkeypatch.setattr(core, "LOADER", loader.BoundedSafeLoader)
+    entries = ", ".join(f"k{n}: 1" for n in range(10_000))
+    text = f"a: &a {{{entries}}}\nb: {{<<: [{', '.join(['*a'] * 10_000)}]}}\n"
+    calls = 0
+    flatten = loader._BoundedMerges.flatten_mapping
+
+    def counted(self: loader._BoundedMerges, node: yaml.MappingNode) -> None:
+        nonlocal calls
+        calls += 1
+        flatten(self, node)
+
+    monkeypatch.setattr(loader._BoundedMerges, "flatten_mapping", counted)
+    with pytest.raises(core.InfoYamlError, match="merge keys copy more than"):
+        core.parse_yaml(text, Path("INFO.yaml"), label="INFO.yaml")
+    assert calls < 100
+
+
 def test_non_utf8_file_is_reported(tmp_path: Path) -> None:
     path = tmp_path / "INFO.yaml"
     path.write_bytes(b"project: \xff\xfe\n")
@@ -720,10 +1071,11 @@ def test_summary_strips_control_characters() -> None:
     assert "\x00" not in report.escape_table_cell("a\x00b")
 
 
-def test_trailing_backslash_cannot_neutralise_the_pipe_escape() -> None:
-    r"""'a\' + '|' must not emit 'a\\|', which GFM reads as a cell break."""
-    assert report.escape_table_cell("a\\|b") == "a\\\\\\|b"
-    assert report.escape_table_cell("a\\") == "a\\\\"
+def test_table_cell_escapes_pipes_and_keeps_backslashes() -> None:
+    r"""GFM drops only the backslash before a pipe; '\\|' stays one cell."""
+    assert report.escape_table_cell("a\\|b") == "a\\\\|b"
+    assert report.escape_table_cell("a\\b") == "a\\b"
+    assert report.escape_table_cell("a\\") == "a\\"
 
 
 def test_summary_renders_findings_as_code_spans() -> None:
@@ -738,6 +1090,41 @@ def test_summary_renders_findings_as_code_spans() -> None:
 def test_summary_renders_schema_findings_as_code_spans() -> None:
     result = report.Result(project="example", schema_errors=["[link](https://x.test)"])
     assert "- `[link](https://x.test)`" in report.render_summary(result, "INFO.yaml")
+
+
+def test_summary_findings_show_pipes_and_backslashes_as_written() -> None:
+    """A bullet is not a table row; a table escape would show literally."""
+    finding = report.LintFinding(
+        line=1, column=1, level="error", rule="colons", message="c\\|d"
+    )
+    result = report.Result(
+        project="example",
+        schema_errors=["a|b"],
+        repository_errors=["e\\"],
+        lint_findings=[finding],
+    )
+    lines = report.render_summary(result, "INFO.yaml").splitlines()
+    assert "- `1:1 [error] c\\|d (colons)`" in lines
+    assert "- `a|b`" in lines
+    assert "- `e\\`" in lines
+
+
+def test_summary_empty_entry_cannot_pair_with_the_next_span() -> None:
+    """Bare '``' would close on the next entry's fence, exposing markup."""
+    result = report.Result(project="p", repositories=["", "`![x](https://x.test)"])
+    lines = report.render_summary(result, "INFO.yaml").splitlines()
+    assert "| Declared repositories | _empty_<br>`` `![x](https://x.test) `` |" in lines
+
+
+def test_summary_placeholder_for_backtick_runs_past_the_fence_limit() -> None:
+    """cmark-gfm renders text after an over-long fence as Markdown."""
+    fits = "`" * 79 + "![x](https://x.test)"
+    long = "`" * 80 + "![x](https://x.test)"
+    result = report.Result(project=fits, repositories=[long], schema_errors=[long])
+    lines = report.render_summary(result, "INFO.yaml").splitlines()
+    assert f"| Project | {report.code_span(fits)} |" in lines
+    assert f"| Declared repositories | {report.LONG_RUN_VALUE} |" in lines
+    assert f"- {report.LONG_RUN_VALUE}" in lines
 
 
 def test_sanitise_collapses_crlf() -> None:
@@ -912,6 +1299,56 @@ def test_disabled_lint_stage_is_skipped_and_recorded(
     assert records["lint-error-count"] == "0"
     assert "| YAML lint | _skipped_ |" in summary
     assert "YAML lint skipped by request" in out
+
+
+def test_entry_too_deep_to_repr_is_reported_end_to_end(
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """validate() renders each entry for the report, as the check does."""
+    document = {
+        key: value for key, value in VALID_INFO.items() if key != "repositories"
+    }
+    depth = 20_000
+    text = (
+        yaml.safe_dump(document)
+        + "repositories: [example, "
+        + "[" * depth
+        + "]" * depth
+        + "]\n"
+    )
+    code, records, _, out = _run_main(
+        workspace, monkeypatch, capsys, text, project="example", lint_yaml="false"
+    )
+    assert code == 1
+    assert records["valid"] == "false"
+    # Without libyaml, the pure-Python loader refuses the depth first.
+    if issubclass(core.LOADER, yaml.SafeLoader):
+        assert "is not a string" in out or "nests too deeply to load" in out
+    else:
+        assert "is not a string" in out
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX decodes bytes as surrogates")
+def test_project_name_not_valid_utf8_is_reported(
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A name byte that is not UTF-8 is escaped in the files, not raised."""
+    code, records, summary, _ = _run_main(
+        workspace,
+        monkeypatch,
+        capsys,
+        yaml.safe_dump(VALID_INFO),
+        project="\udcff",
+        lint_yaml="false",
+    )
+    assert code == 1
+    assert records["valid"] == "false"
+    assert records["project"] == "\\udcff"
+    assert "\\udcff" in summary
 
 
 def test_unrecognised_lint_yaml_value_fails(
@@ -1242,6 +1679,49 @@ def test_parse_report_joins_lines_until_a_rule_closes_the_record() -> None:
     assert findings[0].message == 'duplication of key "a\nb" in mapping'
     assert unparsed is None
     assert lint._parse_report("a.yaml:1:1: [warning] never closes\n")[1]
+
+
+def test_parse_report_does_not_rescan_a_record_that_cannot_close() -> None:
+    """Re-matching the growing record on every line took cubic time.
+
+    This report, under 8 KiB, took about 10 seconds that way.
+    """
+    first = "a.yaml:1:1: [error] " + "a:1:1: [error] (x" * 200
+    text = first + "\n" + "b\n" * 2000
+    started = time.monotonic()
+    findings, unparsed = lint._parse_report(text)
+    assert time.monotonic() - started < 2
+    assert findings == []
+    assert unparsed == text.removesuffix("\n")
+
+
+def test_parse_report_leaves_a_location_int_cannot_convert_unparsed() -> None:
+    """A 5,000-digit line made int() raise ValueError out of the parser."""
+    at_bound = "a.yaml:1:" + "9" * 640 + ": [error] m (colons)"
+    past = "a.yaml:" + "9" * 5000 + ":1: [error] m (colons)"
+    after = "a.yaml:2:1: [error] n (truthy)"
+    findings, unparsed = lint._parse_report(f"{at_bound}\n{past}\n{after}\n")
+    assert [(f.line, f.column) for f in findings] == [(1, int("9" * 640))]
+    assert unparsed == f"{past}\n{after}"
+    assert lint._parse_finding("a.yaml:1:" + "9" * 641 + ": [error] m (colons)") is None
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        pytest.param("9" * 641 + ":1", id="line"),
+        pytest.param("1:" + "9" * 641, id="column"),
+    ],
+)
+def test_parse_report_keeps_a_long_location_out_of_the_path(location: str) -> None:
+    """A bounded pattern read the oversized location as part of the path.
+
+    The record then opened at the later location on the same line, so
+    this error was reported as a warning and nothing was left unparsed.
+    """
+    text = f"a.yaml:{location}: [error] b:2:1: [warning] m (colons)"
+    assert lint._parse_report(f"{text}\n") == ([], text)
+    assert lint._parse_finding(text) is None
 
 
 @pytest.mark.parametrize(
