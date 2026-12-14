@@ -19,6 +19,9 @@ import pytest
 from info_yaml.validate import BUNDLED_SCHEMA, load_yaml
 from scripts import survey, survey_github
 
+cell = survey._cell  # pyright: ignore[reportPrivateUsage]  # Test HTML escaping.
+literal = survey._literal  # pyright: ignore[reportPrivateUsage]  # Test Markdown escaping.
+
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
 
@@ -247,7 +250,7 @@ def test_defective_schema_is_an_error_with_nothing_to_validate(
 
 
 def test_cells_cannot_break_the_table() -> None:
-    assert survey._cell("a | b\nc <br>") == "a \\| b c &lt;br&gt;"
+    assert cell("a | b\nc <br>") == "a \\| b c &lt;br&gt;"
 
 
 def test_markdown_in_a_finding_reaches_the_report_as_text(
@@ -269,7 +272,7 @@ def test_markdown_in_a_finding_reaches_the_report_as_text(
 
 
 def test_literal_cells_cannot_break_the_table() -> None:
-    assert survey._literal("a | `b`\nc <br>") == "``a \\| `b` c <br>``"
+    assert literal("a | `b`\nc <br>") == "``a \\| `b` c <br>``"
 
 
 def test_cache_serves_repeat_fetches(tmp_path: Path) -> None:
@@ -465,10 +468,14 @@ def test_truncated_response_exits_two(
 ) -> None:
     opener = StubOpener([(200, b"[", {})], truncated=True)
     monkeypatch.setenv("SURVEY_TOKEN", "secret")
+
+    def make_fetcher(token: str) -> survey_github.GitHubFetcher:
+        return survey_github.GitHubFetcher(token, opener=opener)
+
     monkeypatch.setattr(
         survey,
         "GitHubFetcher",
-        lambda token: survey_github.GitHubFetcher(token, opener=opener),
+        make_fetcher,
     )
     code = survey.main(["--org", "example", "--token-env", "SURVEY_TOKEN"])
     assert code == survey.EXIT_ERROR

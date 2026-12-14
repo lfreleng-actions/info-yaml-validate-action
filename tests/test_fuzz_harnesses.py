@@ -549,7 +549,15 @@ def test_unchanged_prints_a_member_shared_by_many_sets_once() -> None:
         pytest.param([1, "a", None, b"b", 1.5], id="list"),
         pytest.param({"k": (1,), 2: frozenset({3})}, id="mapping"),
         pytest.param((), id="empty-tuple"),
-        pytest.param([set(), frozenset(), {}, []], id="empties"),
+        pytest.param(
+            [
+                set[object](),
+                frozenset[object](),
+                dict[object, object](),
+                list[object](),
+            ],
+            id="empties",
+        ),
         pytest.param({1, 2}, id="set"),
         pytest.param(["x" * 600], id="cut"),
     ],

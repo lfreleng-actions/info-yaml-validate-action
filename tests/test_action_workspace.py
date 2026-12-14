@@ -115,7 +115,7 @@ def _outputs(path: Path) -> dict[str, str]:
     for line in lines:
         if "<<" in line and ("=" not in line or line.index("<<") < line.index("=")):
             name, delimiter = line.split("<<", 1)
-            body = []
+            body: list[str] = []
             for part in lines:
                 if part == delimiter:
                     break
@@ -243,7 +243,8 @@ def _resolved_step_env(
 ) -> dict[str, str]:
     """The step's own env block: literals as written, expressions from known."""
     env: dict[str, str] = {}
-    for name, value in (step.get("env") or {}).items():
+    step_env: dict[str, Any] = step.get("env") or {}
+    for name, value in step_env.items():
         if "${{" not in str(value):
             env[name] = str(value)
         else:
@@ -496,12 +497,14 @@ def test_setup_uv_python_probe_runs_no_interpreter(layout: Layout) -> None:
     assert UV is not None
     step = _action_steps()["setup-uv"]
     runner_temp = layout.workspace.parent / "runner-temp"
+    step_env: dict[str, Any] = step.get("env") or {}
     env = {
         str(name): str(value).replace(RUNNER_TEMP_EXPR, str(runner_temp))
-        for name, value in (step.get("env") or {}).items()
+        for name, value in step_env.items()
     }
     assert not any("${{" in value for value in env.values())
-    directory = str((step.get("with") or {}).get("working-directory", ""))
+    inputs: dict[str, Any] = step.get("with") or {}
+    directory = str(inputs.get("working-directory", ""))
     directory = directory or SETUP_UV_DEFAULT_DIR
     resolved = {
         SETUP_UV_DEFAULT_DIR: layout.workspace,

@@ -53,7 +53,7 @@ warn_unused_ignores = true
 # The minimum from requires-python.
 pythonVersion = "3.11"
 pythonPlatform = "All"
-typeCheckingMode = "standard"
+typeCheckingMode = "strict"
 # Matches the paths the pre-commit hook passes, so a bare basedpyright
 # run or an editor's language server analyses the same set.
 include = ["info_yaml", "info_yaml_validate.py", "scripts", "tests"]

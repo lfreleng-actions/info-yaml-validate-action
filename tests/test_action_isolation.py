@@ -189,7 +189,7 @@ def test_run_step_uv_calls_name_the_trusted_interpreter(
     step: dict[str, Any],
 ) -> None:
     """Every later uv call passes --python with an absolute interpreter."""
-    env = step.get("env") or {}
+    env: dict[str, Any] = step.get("env") or {}
     for words in _commands(step["run"]):
         if not _starts_uv(words):
             continue

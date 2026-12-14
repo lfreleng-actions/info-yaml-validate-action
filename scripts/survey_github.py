@@ -20,7 +20,7 @@ import urllib.request
 from collections.abc import Callable
 from email.message import Message
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, NotRequired, Protocol, TypedDict, TypeGuard
 
 API_ROOT = "https://api.github.com"
 INFO_PATH = "INFO.yaml"
@@ -48,6 +48,25 @@ class Fetcher(Protocol):
     def fetch_info_yaml(self, org: str, repository: str) -> bytes | None:
         """Return the root INFO.yaml of a repository, or ``None`` if absent."""
         ...
+
+
+class _RepositoryEntry(TypedDict):
+    name: str
+    archived: NotRequired[object]
+    fork: NotRequired[object]
+    private: NotRequired[object]
+
+
+def _is_list(value: object) -> TypeGuard[list[object]]:
+    return isinstance(value, list)
+
+
+def _is_mapping(value: object) -> TypeGuard[dict[object, object]]:
+    return isinstance(value, dict)
+
+
+def _is_repository_entry(value: object) -> TypeGuard[_RepositoryEntry]:
+    return _is_mapping(value) and isinstance(value.get("name"), str)
 
 
 def _integer_header(headers: Message, name: str) -> float | None:
@@ -158,13 +177,15 @@ class GitHubFetcher:
             if status != 200:
                 raise SurveyError(f"listing the repositories of {org}: HTTP {status}")
             try:
-                batch = json.loads(body)
+                batch: object = json.loads(body)
             except ValueError:
                 batch = None
-            if not isinstance(batch, list) or not all(
-                isinstance(entry, dict) and isinstance(entry.get("name"), str)
-                for entry in batch
-            ):
+            if not _is_list(batch):
+                raise SurveyError(
+                    f"listing the repositories of {org}: unexpected response body"
+                )
+            entries = [entry for entry in batch if _is_repository_entry(entry)]
+            if len(entries) != len(batch):
                 raise SurveyError(
                     f"listing the repositories of {org}: unexpected response body"
                 )
@@ -172,7 +193,7 @@ class GitHubFetcher:
                 return sorted(names, key=str.lower)
             names.extend(
                 entry["name"]
-                for entry in batch
+                for entry in entries
                 if not entry.get("archived")
                 and not entry.get("fork")
                 and not entry.get("private")
