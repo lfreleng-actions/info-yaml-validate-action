@@ -33,13 +33,13 @@ import html
 import os
 import re
 import sys
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, cast
 
 import jsonschema
-from jsonschema.exceptions import SchemaError, UnknownType
+from jsonschema.exceptions import SchemaError, UnknownType, ValidationError
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 
@@ -89,6 +89,10 @@ EXIT_REGRESSION = 1
 EXIT_ERROR = 2
 
 
+class _ValidatorWithTypedErrors(Protocol):
+    def iter_errors(self, instance: object) -> Iterator[ValidationError]: ...
+
+
 def legacy_validate_schema(document: Any, schema: Any) -> list[str]:
     """Validate as ``yaml-verify-schema.py`` did: Draft 4, schema unchecked.
 
@@ -103,7 +107,10 @@ def legacy_validate_schema(document: Any, schema: Any) -> list[str]:
         registry=Registry(),
     )
     try:
-        errors = sorted(validator.iter_errors(document), key=str)
+        # The library's schema overload leaves this iterator's error type unknown.
+        errors = sorted(
+            cast(_ValidatorWithTypedErrors, validator).iter_errors(document), key=str
+        )
     except (
         SchemaError,
         UnknownType,

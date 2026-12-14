@@ -16,7 +16,7 @@ import re
 import subprocess  # nosec B404 - runs the pinned yamllint executable alone
 import sysconfig
 from pathlib import Path, PurePath
-from typing import Any
+from typing import cast
 
 import yaml
 
@@ -58,6 +58,7 @@ YAMLLINT_PYTHON_ENV = {
     "PYTHONNOUSERSITE": "1",
     "PYTHONSAFEPATH": "1",
 }
+
 
 # One record of 'yamllint -f parsable' output. The rule identifier is the
 # last parenthesised token; a syntax error carries the literal '(syntax)'.
@@ -122,12 +123,12 @@ def _is_builtin_lint_config(name: str) -> bool:
     return name in BUNDLED_LINT_CONFIGS
 
 
-def _as_names(value: Any) -> list[str]:
+def _as_names(value: object) -> list[str]:
     """Normalise a yamllint filename setting: one string, or a list of them."""
     if isinstance(value, str):
         return [value]
     if isinstance(value, list):
-        return [item for item in value if isinstance(item, str)]
+        return [item for item in cast(list[object], value) if isinstance(item, str)]
     return []
 
 
@@ -147,7 +148,7 @@ def _contain_lint_config(config: Path, workspace: Path, seen: set[Path]) -> None
     """
     seen.add(config)
     try:
-        conf = yaml.safe_load(config.read_text(encoding="utf-8"))
+        conf: object = yaml.safe_load(config.read_text(encoding="utf-8"))
     except UnicodeDecodeError:
         raise InfoYamlError(
             f"yamllint configuration '{config.name}' is not UTF-8; only UTF-8 "
@@ -160,16 +161,17 @@ def _contain_lint_config(config: Path, workspace: Path, seen: set[Path]) -> None
     if not isinstance(conf, dict):
         return
 
-    names = _as_names(conf.get("ignore-from-file"))
-    rules = conf.get("rules")
+    names = _as_names(cast(dict[object, object], conf).get("ignore-from-file"))
+    rules = cast(dict[object, object], conf).get("rules")
     if isinstance(rules, dict):
-        for rule in rules.values():
+        for rule in cast(dict[object, object], rules).values():
             if isinstance(rule, dict):
-                names.extend(_as_names(rule.get("ignore-from-file")))
+                rule_mapping = cast(dict[object, object], rule)
+                names.extend(_as_names(rule_mapping.get("ignore-from-file")))
     for name in names:
         contain(name, workspace, label="yamllint ignore-from-file")
 
-    extends = conf.get("extends")
+    extends: object = cast(dict[object, object], conf).get("extends")
     if "extends" in conf and not isinstance(extends, str):
         # yamllint tests the value for a '/' and raises TypeError on
         # anything but a string, which would end the run with a traceback

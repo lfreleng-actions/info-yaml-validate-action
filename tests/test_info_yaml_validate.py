@@ -10,6 +10,7 @@ import subprocess
 import sys
 import textwrap
 import time
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
@@ -18,10 +19,26 @@ import pytest
 import yaml
 
 import info_yaml_validate as iyv
-from info_yaml import checks, lint, loader, report
+from info_yaml import checks, entry_display, lint, loader, report
 from info_yaml import validate as core
 
+BoundedMerges = loader._BoundedMerges  # pyright: ignore[reportPrivateUsage]  # Test the merge guard.
+as_bool = iyv._as_bool  # pyright: ignore[reportPrivateUsage]  # Test the input parser.
+leaves_bundled_dir = lint._leaves_bundled_dir  # pyright: ignore[reportPrivateUsage]  # Test path containment.
+parse_finding = lint._parse_finding  # pyright: ignore[reportPrivateUsage]  # Test finding parsing.
+parse_report = lint._parse_report  # pyright: ignore[reportPrivateUsage]  # Test report parsing.
+
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
+
+
+def _constant_process_runner(
+    result: subprocess.CompletedProcess[str],
+) -> Callable[..., subprocess.CompletedProcess[str]]:
+    def run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        return result
+
+    return run
+
 
 # A document that satisfies the bundled schema. Individual tests copy this
 # and mutate one field, so a failure names the field it broke.
@@ -487,7 +504,7 @@ def test_long_scalar_in_entry_is_rendered_from_a_prefix(
         lengths.append(len(value))
         return repr(value)
 
-    monkeypatch.setattr(checks, "repr", spy, raising=False)
+    monkeypatch.setattr(entry_display, "repr", spy, raising=False)
     shared = ["\0" * 60_000]
     findings = core.check_repositories([shared] * 3, "example")
     assert len(findings) == 3
@@ -506,7 +523,7 @@ def test_shared_int_in_entries_is_converted_once(
             converted.append(value)
         return repr(value)
 
-    monkeypatch.setattr(checks, "repr", spy, raising=False)
+    monkeypatch.setattr(entry_display, "repr", spy, raising=False)
     shared = 16**3000
     entries = [shared, shared, [shared], {"k": [shared]}]
     findings = core.check_repositories(entries, "example")
@@ -869,14 +886,14 @@ def test_merge_fan_out_is_refused_before_rescanning(
     entries = ", ".join(f"k{n}: 1" for n in range(10_000))
     text = f"a: &a {{{entries}}}\nb: {{<<: [{', '.join(['*a'] * 10_000)}]}}\n"
     calls = 0
-    flatten = loader._BoundedMerges.flatten_mapping
+    flatten = BoundedMerges.flatten_mapping
 
-    def counted(self: loader._BoundedMerges, node: yaml.MappingNode) -> None:
+    def counted(self: BoundedMerges, node: yaml.MappingNode) -> None:
         nonlocal calls
         calls += 1
         flatten(self, node)
 
-    monkeypatch.setattr(loader._BoundedMerges, "flatten_mapping", counted)
+    monkeypatch.setattr(BoundedMerges, "flatten_mapping", counted)
     with pytest.raises(core.InfoYamlError, match="merge keys copy more than"):
         core.parse_yaml(text, Path("INFO.yaml"), label="INFO.yaml")
     assert calls < 100
@@ -902,24 +919,24 @@ def test_result_is_valid_only_when_both_checks_are_clean() -> None:
 
 @pytest.mark.parametrize("value", ["true", "TRUE", "1", "yes", "on", " true "])
 def test_truthy_boolean_inputs(value: str) -> None:
-    assert iyv._as_bool(value, default=False, name="flag")
+    assert as_bool(value, default=False, name="flag")
 
 
 @pytest.mark.parametrize("value", ["false", "FALSE", "0", "no", "off"])
 def test_falsy_boolean_inputs(value: str) -> None:
-    assert not iyv._as_bool(value, default=True, name="flag")
+    assert not as_bool(value, default=True, name="flag")
 
 
 @pytest.mark.parametrize("value", ["enabled", "disabled", "nonsense", "2", "y"])
 def test_unrecognised_boolean_input_is_rejected(value: str) -> None:
     """A mis-spelling must not quietly switch a gate off."""
     with pytest.raises(core.InfoYamlError, match="must be a boolean"):
-        iyv._as_bool(value, default=True, name="require-repository-match")
+        as_bool(value, default=True, name="require-repository-match")
 
 
 def test_empty_boolean_input_takes_the_default() -> None:
-    assert iyv._as_bool("", default=True, name="flag")
-    assert not iyv._as_bool("   ", default=False, name="flag")
+    assert as_bool("", default=True, name="flag")
+    assert not as_bool("   ", default=False, name="flag")
 
 
 # --------------------------------------------------------------------------
@@ -1572,14 +1589,14 @@ def test_extends_outside_the_bundled_set_is_a_workspace_path(
 )
 def test_bundled_lookup_escape_detection_on_windows(name: str, leaves: bool) -> None:
     conf = PureWindowsPath("yamllint", "conf")
-    assert lint._leaves_bundled_dir(name, conf) is leaves
+    assert leaves_bundled_dir(name, conf) is leaves
 
 
 def test_bundled_lookup_cannot_leave_the_conf_dir_on_posix() -> None:
     """Without a '/' a POSIX name is one component; the slash test covers the rest."""
     conf = PurePosixPath("yamllint", "conf")
     for name in ("default", "..", r"C:\ws\base", r"..\outside", "C:relative"):
-        assert lint._leaves_bundled_dir(name, conf) is False
+        assert leaves_bundled_dir(name, conf) is False
 
 
 def test_extends_that_escapes_the_bundled_lookup_is_refused(
@@ -1599,7 +1616,11 @@ def test_extends_that_escapes_the_bundled_lookup_is_refused(
     fails with the failure outputs written, before yamllint loads
     anything, and the sibling is never read.
     """
-    monkeypatch.setattr(lint, "_leaves_bundled_dir", lambda name, *a: True)
+
+    def always_leaves(name: str, *args: object) -> bool:
+        return True
+
+    monkeypatch.setattr(lint, "_leaves_bundled_dir", always_leaves)
     (workspace / "base").write_text("---\nextends: relaxed\n")
     (workspace / "base.yaml").write_text(f"---\nextends: {escape_target}\n")
     (workspace / ".yamllint").write_text("---\nextends: base\n")
@@ -1668,7 +1689,7 @@ def test_multiline_warning_is_one_finding_and_does_not_fail(
 
 
 def test_parse_report_joins_lines_until_a_rule_closes_the_record() -> None:
-    findings, unparsed = lint._parse_report(
+    findings, unparsed = parse_report(
         'a.yaml:3:1: [warning] duplication of key "a\nb" in mapping (key-duplicates)\n'
         "a.yaml:4:1: [error] too many spaces after colon (colons)\n"
     )
@@ -1678,7 +1699,7 @@ def test_parse_report_joins_lines_until_a_rule_closes_the_record() -> None:
     ]
     assert findings[0].message == 'duplication of key "a\nb" in mapping'
     assert unparsed is None
-    assert lint._parse_report("a.yaml:1:1: [warning] never closes\n")[1]
+    assert parse_report("a.yaml:1:1: [warning] never closes\n")[1]
 
 
 def test_parse_report_does_not_rescan_a_record_that_cannot_close() -> None:
@@ -1689,7 +1710,7 @@ def test_parse_report_does_not_rescan_a_record_that_cannot_close() -> None:
     first = "a.yaml:1:1: [error] " + "a:1:1: [error] (x" * 200
     text = first + "\n" + "b\n" * 2000
     started = time.monotonic()
-    findings, unparsed = lint._parse_report(text)
+    findings, unparsed = parse_report(text)
     assert time.monotonic() - started < 2
     assert findings == []
     assert unparsed == text.removesuffix("\n")
@@ -1700,10 +1721,10 @@ def test_parse_report_leaves_a_location_int_cannot_convert_unparsed() -> None:
     at_bound = "a.yaml:1:" + "9" * 640 + ": [error] m (colons)"
     past = "a.yaml:" + "9" * 5000 + ":1: [error] m (colons)"
     after = "a.yaml:2:1: [error] n (truthy)"
-    findings, unparsed = lint._parse_report(f"{at_bound}\n{past}\n{after}\n")
+    findings, unparsed = parse_report(f"{at_bound}\n{past}\n{after}\n")
     assert [(f.line, f.column) for f in findings] == [(1, int("9" * 640))]
     assert unparsed == f"{past}\n{after}"
-    assert lint._parse_finding("a.yaml:1:" + "9" * 641 + ": [error] m (colons)") is None
+    assert parse_finding("a.yaml:1:" + "9" * 641 + ": [error] m (colons)") is None
 
 
 @pytest.mark.parametrize(
@@ -1720,8 +1741,8 @@ def test_parse_report_keeps_a_long_location_out_of_the_path(location: str) -> No
     this error was reported as a warning and nothing was left unparsed.
     """
     text = f"a.yaml:{location}: [error] b:2:1: [warning] m (colons)"
-    assert lint._parse_report(f"{text}\n") == ([], text)
-    assert lint._parse_finding(text) is None
+    assert parse_report(f"{text}\n") == ([], text)
+    assert parse_finding(text) is None
 
 
 @pytest.mark.parametrize(
@@ -1815,7 +1836,13 @@ def test_crlf_line_endings_reach_yamllint_unchanged(
     # _run_main writes with text-mode translation, so write the bytes here
     # and hand it text it will rewrite identically.
     (workspace / "INFO.yaml").write_bytes(crlf.encode("utf-8"))
-    monkeypatch.setattr(Path, "write_text", lambda self, *a, **k: None)
+
+    def ignore_write_text(
+        path: Path, data: str, *args: object, **kwargs: object
+    ) -> int:
+        return len(data)
+
+    monkeypatch.setattr(Path, "write_text", ignore_write_text)
     code, records, _, out = _run_main(workspace, monkeypatch, capsys, crlf)
     assert (workspace / "INFO.yaml").read_bytes() == crlf.encode("utf-8")
     if expect_error:
@@ -2226,7 +2253,7 @@ def test_crash_after_a_partial_report_is_not_a_verdict(
         stdout="INFO.yaml:8:10: [error] too many spaces after colon (colons)\n",
         stderr="Traceback (most recent call last):\n  ...\nre.error: boom\n",
     )
-    monkeypatch.setattr(lint.subprocess, "run", lambda *a, **k: partial)
+    monkeypatch.setattr(lint.subprocess, "run", _constant_process_runner(partial))
     code, records, _, out = _run_main(
         workspace, monkeypatch, capsys, LINT_FAILURE.read_text(encoding="utf-8")
     )
@@ -2255,7 +2282,7 @@ def test_report_and_status_must_agree(
     completed: subprocess.CompletedProcess[str],
 ) -> None:
     """Output the action cannot account for fails the run rather than a guess."""
-    monkeypatch.setattr(lint.subprocess, "run", lambda *a, **k: completed)
+    monkeypatch.setattr(lint.subprocess, "run", _constant_process_runner(completed))
     code, records, _, _ = _run_main(
         workspace, monkeypatch, capsys, LINT_FAILURE.read_text(encoding="utf-8")
     )
@@ -2265,7 +2292,7 @@ def test_report_and_status_must_agree(
 
 def test_syntax_finding_keeps_yamllint_wording_without_a_rule() -> None:
     """'(syntax)' is part of yamllint's description, not a rule identifier."""
-    finding = lint._parse_finding(
+    finding = parse_finding(
         "INFO.yaml:2:7: [error] syntax error: expected ',' or ']' (syntax)"
     )
     assert finding == report.LintFinding(
@@ -2275,7 +2302,7 @@ def test_syntax_finding_keeps_yamllint_wording_without_a_rule() -> None:
         rule=None,
         message="syntax error: expected ',' or ']' (syntax)",
     )
-    ruled = lint._parse_finding(
+    ruled = parse_finding(
         "INFO.yaml:2:81: [error] line too long (98 > 80 characters) (line-length)"
     )
     assert ruled is not None
