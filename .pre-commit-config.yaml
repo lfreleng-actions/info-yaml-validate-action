@@ -145,7 +145,7 @@ repos:
           - pytest==9.2.0
           - PyYAML==6.0.5
           - referencing==0.37.0
-          - types-jsonschema==4.26.0.20261223
+          - types-jsonschema==4.26.0.20261224
           - types-PyYAML==6.0.12.20261223
 
   - repo: https://github.com/lfreleng-actions/gha-workflow-linter
